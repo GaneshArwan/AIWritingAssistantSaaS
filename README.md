@@ -1,145 +1,161 @@
-# SYS.WRITER: Core Architecture & Security Systems
+# SYS.WRITER
 
-A multi-tenant SaaS platform engineered with a strict, security-first backend architecture. The system is designed to handle user quotas, enforce draconian abuse-prevention policies, and provide highly isolated data environments, completely optimized for one-time payment architectures (e.g., Midtrans QRIS in the Indonesian market).
+A multi-tenant writing SaaS with database-enforced usage quotas, abuse prevention, and per-tenant data isolation. Billing uses one-time Midtrans payments (QRIS and bank transfer) instead of recurring subscriptions, which suits the Indonesian market.
 
-This document outlines the core backend systems, security guardrails, and the operational lifecycle of the platform.
+This document covers the backend systems, the security measures, and how a user's access changes over time.
 
-## Live Demo
+## Live demo
 
-Live Deployment: [ai-writing-assistant-saas-three.vercel.app](https://ai-writing-assistant-saas-three.vercel.app/)
+Live deployment: [ai-writing-assistant-saas-three.vercel.app](https://ai-writing-assistant-saas-three.vercel.app/)
 
-![Live Demo](docs/media/demo.gif)
+![Walkthrough of the landing page and the sign-in flow](docs/media/demo.gif)
 
-[Watch full MP4 walkthrough](docs/media/demo.mp4)
+[Watch the MP4 walkthrough](docs/media/demo.mp4)
 
 ## Screenshots
 
-| Landing Interface | Authentication Flow |
+| Landing page | Sign-in form with Cloudflare Turnstile |
 | :---: | :---: |
-| ![Landing Interface](docs/media/screenshot-desktop.png) | ![Authentication Flow](docs/media/screenshot-interactive.png) |
+| ![Landing page header and hero headline](docs/media/screenshot-desktop.png) | ![Sign-in form with a Cloudflare Turnstile check](docs/media/screenshot-interactive.png) |
 
 ---
 
-## 1. Engine & Output Pipeline
+## 1. Engine and output
 
-- **Core AI Engine:** Google Gemini 3 Flash.
-- **Delivery Mechanism:** Direct low-latency text streaming to the client. Responses are processed and rendered incrementally in a brutally minimal, terminal-inspired interface.
-- **Data Persistence:** All generated outputs are logged asynchronously into the `generations` database table after the stream concludes, ensuring no blockages on the user's critical path.
-
----
-
-## 2. Draconian Quota & Usage Enforcement
-
-Usage tracking and quota enforcement are handled entirely at the database layer (PostgreSQL) to guarantee atomic operations and prevent Time-Of-Check to Time-Of-Use (TOCTOU) bypasses commonly found in standard SaaS middleware.
-
-### Tier Limits & Constraints
-- **FREE Tier:** Operates strictly as a one-time trial. **1 generation lifetime limit.** There are no monthly refills. Once exhausted, the account is permanently locked out of generation.
-- **PRO Tier:** Features nested constraints:
-  - **30 generations per month** overall.
-  - **5 generations per day** hard cap.
-- **Dynamic FIFO Rollover System:** Unused PRO quotas are automatically banked and rolled over up to a maximum of 2 past months. The system calculates rollovers dynamically via a chronological FIFO ledger, meaning if you didn't use 20 quotas from Month 1, they are available in Month 2 and Month 3 before expiring.
-- **Graceful Downgrade:** The system evaluates the `subscription_expires_at` timestamp on every render and generation call. The moment a Pro subscription expires, the user's dashboard and API limits immediately fall back to the Free tier parameters.
-
-### Atomic Database Operations
-To prevent race conditions where a user spams the API concurrently to bypass limits:
-1. The backend triggers a check that preemptively calls a Supabase RPC function (`increment_generation_count`).
-2. This RPC executes an atomic direct table update inside the database transaction.
-3. If the quota is exceeded, the database rejects the transaction, ensuring zero leakage of AI credits.
-
-### Automated Lifecycle Refunds
-The backend features a robust compensation lifecycle. If the generation engine (Gemini) times out or fails *after* the quota has been preemptively deducted, the system automatically triggers a compensation RPC (`decrement_generation_count`) to refund the user's daily and monthly quota. Users are never penalized for system outages.
+- The AI engine is Google Gemini 3 Flash.
+- Responses stream directly to the client and render incrementally in a minimal, terminal-style interface.
+- After a stream ends, the output is written asynchronously to the `generations` table, so logging never blocks the user.
 
 ---
 
-## 3. Timezone-Aware Quota Resets
+## 2. Quotas and usage limits
 
-Unlike standard SaaS applications that arbitrarily reset quotas based on server UTC time, SYS.WRITER implements dynamic localized resets:
+Quota tracking and enforcement run in PostgreSQL. Checking and updating the counter in one atomic database operation avoids the time-of-check to time-of-use (TOCTOU) bypasses that application middleware can allow.
 
-1. **Header Injection:** The frontend extracts the client's physical local timezone via browser APIs and injects it into the `x-user-timezone` HTTP header on every generation request.
-2. **Backend Resolution:** The Next.js API parses this header and dynamically formats the daily (`YYYY-MM-DD`) and monthly (`YYYY-MM`) boundary strings relative to the user's specific locale.
-3. **Database Execution:** These localized date strings are passed to the Supabase RPC functions. 
-**Result:** A user located in Jakarta (UTC+7) will have their daily quota reset exactly at `00:00 WIB` local time, while a user in Tokyo will reset at `00:00 JST`.
+### Tier limits
 
----
+- **Free tier:** a one-time trial with 1 generation for the lifetime of the account. There is no monthly refill. Once the generation is used, the account cannot generate again.
+- **Pro tier:** 30 generations per month, with a hard cap of 5 per day.
+- **Rollover:** unused Pro quota carries forward for up to 2 past months. The system computes rollover from a chronological FIFO ledger. If a user leaves 20 generations unused in month 1, those 20 are still available in months 2 and 3 before they expire.
+- **Downgrade:** on every render and generation call, the system checks `subscription_expires_at`. When a Pro subscription expires, the dashboard and API limits fall back to the Free tier immediately.
 
-## 4. Advanced Abuse Prevention Firewall
+### Atomic database operations
 
-A comprehensive suite of network and database-level guardrails is deployed to prevent free-tier abuse, account farming, and resource exhaustion.
+Concurrent requests cannot be used to bypass the limits:
 
-### Strict Server-Side Authentication
-- All protected routes (e.g., `/dashboard/*`) are secured at the Server Component (`layout.tsx`) layer.
-- Unauthenticated requests are intercepted and redirected to `/login` on the server before any client-side bundle is transmitted, completely eliminating unauthorized layout flashes or client-side API probing.
+1. Before generating, the backend calls the Supabase RPC `increment_generation_count`.
+2. The RPC updates the table atomically inside a database transaction.
+3. If the quota is exceeded, the database rejects the transaction, so no AI credits are spent.
 
-### 6-Month Account Deletion Penalty (Database Trigger)
-To prevent users from circumventing the "1 Generation Lifetime" free tier by deleting and recreating their accounts:
-- A PostgreSQL `BEFORE INSERT` trigger is attached to the Supabase `auth.users` table.
-- When an account is deleted, a secondary `AFTER DELETE` trigger permanently logs the user's email into a `deleted_users_cooloff` table alongside a timestamp.
-- If a new registration attempt matches an email in the cool-off table, the `BEFORE INSERT` trigger calculates the time delta. If it has been less than 6 months, the database throws an exception and forcefully terminates the registration at the lowest level.
+### Refunds on failure
 
-### Disposable Email & Plus-Addressing Filter
-- **Plus Addressing Blocked:** The API sanitizes incoming registration payloads and rejects standard alias exploits (e.g., `user+spam@gmail.com`), forcing users to use base email addresses.
-- **Disposable Email Firewall:** The system checks email domains against a hard-coded registry of disposable/temporary email providers (e.g., TempMail, 10MinuteMail) and blocks them at the perimeter.
-
-### IP Rate Limiting & Network Fingerprinting
-- The system extracts the real IP address from incoming requests using strict cloud headers (e.g., `x-vercel-forwarded-for`).
-- It tracks the number of distinct Free-Tier accounts generating content from a single IP network.
-- **Hard Limit:** A maximum of 3 unique accounts per IP address is permitted. Any subsequent accounts originating from the same IP are flagged in the `abuse_logs` table and immediately blocked.
-
-### Bot Mitigation (Cloudflare Turnstile)
-- Registration and authentication flows are protected by Cloudflare Turnstile CAPTCHA.
-- Tokens are strictly verified server-side by Supabase Auth options (`captchaToken`), ensuring automated bot registrations are dropped before hitting the database.
-
-### Payload Size Limitation
-- All text inputs to the generative AI API are strictly bound to a maximum length of 3,000 characters.
-- This mitigates prompt-stuffing attacks and prevents malicious actors from exhausting the system's input token context limits.
-
-### Security by Obscurity
-All client-facing authentication errors (e.g., failed login, blocked registration due to the 6-month penalty) are sanitized into generic strings like "Registration failed. You may have violated our Terms." This deliberate obfuscation prevents malicious actors from performing email enumeration or reverse-engineering the abuse guardrails.
-
-### Strict Content-Security-Policy (CSP)
-- Enforced at the Next.js configuration level (`next.config.ts`) via HTTP response headers.
-- **XSS Mitigation:** `script-src` and `style-src` are strictly sandboxed. Production builds forbid `'unsafe-inline'` script executions (except where securely whitelisted by nonce or framework internals).
-- **Network Isolation:** `connect-src` explicitly whitelists only trusted domains (`*.supabase.co`, `api.midtrans.com`). Generative AI calls to Google Gemini are entirely proxied through the backend server, meaning the Google API key and inference endpoints are never exposed to the client's browser.
-- **Clickjacking Prevention:** `X-Frame-Options: SAMEORIGIN` completely blocks the application from being embedded in malicious iframes.
+If Gemini times out or fails after the quota was deducted, the backend calls the `decrement_generation_count` RPC to refund the user's daily and monthly quota. Users are not charged for system outages.
 
 ---
 
-## 5. Tenant Data Isolation & Compliance
+## 3. Timezone-aware quota resets
 
-### Row Level Security (RLS)
-- All user-generated content, usage metrics, and telemetry are strongly isolated via PostgreSQL Row Level Security.
-- An authenticated user session can only perform `SELECT`, `INSERT`, or `UPDATE` operations on rows where `user_id == auth.uid()`. Cross-tenant data leakage is cryptographically impossible at the database query level.
+Quotas reset on the user's local time instead of server UTC.
 
-### GDPR / Data Erasure Compliance
-- Users can trigger a permanent account termination from their Dashboard Settings.
-- The system calls the Supabase Admin API to delete the primary authentication identity. Through PostgreSQL's `ON DELETE CASCADE` mechanics, all associated records—including payment logs, generations, and usage statistics—are atomically wiped from the database without leaving orphaned records (except for the anonymized email hash in the cool-off table).
+1. The frontend reads the browser's timezone and sends it in the `x-user-timezone` header on every generation request.
+2. The Next.js API parses the header and formats the daily (`YYYY-MM-DD`) and monthly (`YYYY-MM`) boundary strings for that timezone.
+3. Those strings are passed to the Supabase RPC functions.
 
-### AI Safety & Content Guardrails
-- The Gemini generation pipeline is explicitly configured to block harmful generations.
-- `HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE` is enforced strictly across all categories (Harassment, Hate Speech, Sexually Explicit, Dangerous Content).
+A user in Jakarta (UTC+7) gets a daily reset at 00:00 WIB. A user in Tokyo gets one at 00:00 JST.
 
 ---
 
-## 6. Tailored Payment Architecture (Midtrans)
+## 4. Abuse prevention
 
-The billing infrastructure has been architected specifically for emerging markets (Indonesia) that favor **One-Time Payments** over recurring credit-card subscriptions:
+Network-level and database-level checks limit free-tier abuse, account farming, and resource exhaustion.
 
-- **Dual-Tier Access:** Pro packages are sold as strict **28-day** (Monthly) or **365-day** (Yearly) access blocks via QRIS or Bank Transfer through the Midtrans gateway.
-- **Strict Renew (Capitalist Forfeiture):** Because there are no recurring mandates, users manually renew their access. If a user purchases a new plan while still having an active subscription, the system enforces a strict reset from `TODAY`. Any remaining days from the previous subscription are instantly forfeited.
-- **Order ID Length Constraints & Reconciliation:** Midtrans enforces a strict 50-character limit on the `order_id` field. Since Supabase UUIDs are 36 characters long, concatenating them with timestamps frequently causes string overflow. The checkout API bypasses this by generating a truncated `order_id` (using only the first 8 chars of the UUID) while securely embedding the full user UUID into Midtrans's `custom_field1`. The webhook then safely reconciles the transaction using `custom_field1` directly against the database.
-- **Anti-Replay Attack Webhook:** The Midtrans webhook relies on cryptographic signature validation using `timingSafeEqual`. To prevent attackers from resending an old, successful webhook payload to gain free months, the database stores the `latest_order_id` on the `users` table. The webhook explicitly rejects any payload carrying an already-processed `order_id`.
+### Server-side authentication
+
+- Protected routes such as `/dashboard/*` are guarded in the server component layout (`layout.tsx`).
+- Unauthenticated requests are redirected to `/login` on the server, before any client bundle is sent. This removes layout flashes and client-side API probing.
+
+### Six-month deletion penalty
+
+This stops users from getting around the one-generation free tier by deleting and recreating their account.
+
+- A PostgreSQL `AFTER DELETE` trigger on the Supabase `auth.users` table writes an anonymized hash of the deleted user's email and a timestamp to the `deleted_users_cooloff` table.
+- A `BEFORE INSERT` trigger on the same table checks each new registration against the cool-off table. If the email matches and less than 6 months have passed, the trigger raises an exception and the registration fails.
+
+### Disposable email and plus-address filter
+
+- Plus addressing is blocked. The API rejects aliases such as `user+spam@gmail.com`, so users must register with the base address.
+- Email domains are checked against a hard-coded list of disposable providers (for example TempMail and 10MinuteMail) and blocked.
+
+### IP rate limiting
+
+- The real client IP is read from cloud headers such as `x-vercel-forwarded-for`.
+- The system counts distinct free-tier accounts per IP network.
+- At most 3 accounts per IP address are allowed. Further accounts from the same IP are recorded in the `abuse_logs` table and blocked.
+
+### Bot protection (Cloudflare Turnstile)
+
+- Registration and sign-in are protected by Cloudflare Turnstile.
+- Supabase Auth verifies the token on the server (`captchaToken`), so automated registrations are dropped before they reach the database.
+
+### Payload size limit
+
+- Text inputs to the generative AI API are capped at 3,000 characters.
+- The cap limits prompt stuffing and protects the input token budget.
+
+### Generic error messages
+
+Client-facing authentication errors, such as a failed login or a registration blocked by the 6-month penalty, are returned as generic strings like "Registration failed. You may have violated our Terms." This prevents email enumeration and keeps the abuse rules from being reverse-engineered.
+
+### Content Security Policy
+
+- The policy is set in `next.config.ts` through HTTP response headers.
+- `script-src` and `style-src` are restricted. Production builds forbid `'unsafe-inline'` scripts except where a nonce or framework internals allow them.
+- `connect-src` allows only trusted domains (`*.supabase.co`, `api.midtrans.com`). Calls to Google Gemini go through the backend, so the Google API key and inference endpoints never reach the browser.
+- `X-Frame-Options: SAMEORIGIN` blocks embedding the app in other sites' iframes.
 
 ---
 
-## Local Development & Deployment
+## 5. Tenant data isolation
+
+### Row Level Security
+
+- User content, usage metrics, and telemetry are protected by PostgreSQL Row Level Security.
+- An authenticated session can run `SELECT`, `INSERT`, or `UPDATE` only on rows where `user_id == auth.uid()`.
+
+### Account deletion
+
+- Users can delete their account from Dashboard Settings.
+- The system calls the Supabase Admin API to delete the authentication identity. `ON DELETE CASCADE` then removes payment logs, generations, and usage statistics in the same operation. The only record left is the anonymized email hash in the cool-off table.
+
+### Content safety
+
+- The Gemini pipeline is configured to block harmful generations.
+- `HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE` applies to all categories: harassment, hate speech, sexually explicit content, and dangerous content.
+
+---
+
+## 6. Payments (Midtrans)
+
+Billing is built around one-time payments, which are more common than recurring card subscriptions in Indonesia.
+
+- **Access blocks:** Pro is sold as 28-day (monthly) or 365-day (yearly) access, paid by QRIS or bank transfer through Midtrans.
+- **Renewal:** there are no recurring mandates, so users renew manually. Buying a new plan while a subscription is active resets the period from today, and the remaining days of the old plan are forfeited.
+- **Order ID length:** Midtrans limits `order_id` to 50 characters. Supabase UUIDs are 36 characters, so adding a timestamp can overflow the limit. The checkout API builds a truncated `order_id` from the first 8 characters of the UUID and stores the full user UUID in Midtrans `custom_field1`. The webhook uses `custom_field1` to match the transaction in the database.
+- **Replay protection:** the webhook verifies the signature with `timingSafeEqual`. The database stores `latest_order_id` on the `users` table, and the webhook rejects any payload whose `order_id` was already processed, so an old successful payload cannot be resent to gain free months.
+
+---
+
+## Local development
 
 ### Prerequisites
-- Node.js 18+
-- Supabase CLI / Remote Supabase Project
+
+- Node.js 18 or later
+- Supabase CLI or a remote Supabase project
 - PostgreSQL
 
-### Environment Setup
-Create a `.env.local` file in the root directory:
+### Environment setup
+
+Create a `.env.local` file in the project root:
 
 ```env
 NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
@@ -157,22 +173,23 @@ NEXT_PUBLIC_MIDTRANS_CLIENT_KEY=your_midtrans_client_key
 
 ### Installation
 
-1. **Install dependencies:**
+1. Install dependencies:
    ```bash
    npm install
    ```
 
-2. **Database Migrations:**
-   Ensure you run the required SQL scripts in your Supabase SQL Editor to construct the schema.
+2. Run the SQL scripts in the Supabase SQL Editor to create the schema.
 
-3. **Start the server:**
+3. Start the server:
    ```bash
    npm run dev
    ```
-   The application will be available at `http://localhost:3000`.
+   The app runs at `http://localhost:3000`.
 
-### Developer Tools
-- **PRO Simulation:** While running in `development` mode (`NODE_ENV=development`), users can simulate a PRO purchase without triggering the Midtrans gateway. An explicit `SIMULATE_PRO` button becomes visible on the `/dashboard/billing` page. This securely triggers the `/api/dev/simulate-pro` route, which is hardware-locked to reject requests in production.
+### Developer tools
+
+In development mode (`NODE_ENV=development`), you can simulate a Pro purchase without calling Midtrans. A `SIMULATE_PRO` button appears on `/dashboard/billing` and calls `/api/dev/simulate-pro`, which rejects requests in production.
 
 ## License
+
 Proprietary. All rights reserved. Do not distribute.
