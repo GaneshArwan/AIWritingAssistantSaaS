@@ -10,7 +10,8 @@
     "test": "vitest run"
   },
   "overrides": {
-    "postcss": "^8.5.10"
+    "postcss": "^8.5.10",
+    "postcss-selector-parser": "^6.1.6"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
